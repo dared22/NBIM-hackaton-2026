@@ -27,5 +27,5 @@ The company documents behind each 2026 proposal in the demo on branch `marie`
 (`data/outputs/dashboard/predictions_jev.csv` at commit 318ea69): the link, a label and
 the list the demo shows (SEC proxy, EDINET annual report, DART report; each filed before
 the meeting). 591 of the 1,539 proposals have one. No vote, rationale or score is in the
-file. Used only by `src/reports.py`, so that main's decisions can be
+file. Used only by `src/outputs.py`, so that main's decisions can be
 shown in that demo with the same document links.

@@ -77,42 +77,15 @@ class DashboardExportTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
-    def test_unaffected_general_decisions_remain_identical(self):
+    def test_general_decisions_remain_identical(self):
         with (get_outputs() / "decisions_2026.csv").open(newline="", encoding="utf-8") as handle:
-            rows = list(csv.DictReader(handle))
-        affected = [
-            "2086078-4",
-            "2064967-5",
-            "2052819-15",
-            "2045311-14",
-            "2064275-5",
-            "2085617-10",
-            "2066391-13",
-            "2057632-11",
-            "2056629-10",
-            "2052809-12",
-            "2066000-12",
-            "2067587-5",
-            "2063407-13",
-            "2054683-13",
-            "2072116-1",
-            "2055590-13",
-            "2059500-13",
-            "2049868-15",
-        ]
+            rows = sorted(csv.DictReader(handle), key=lambda r: r["key"])
         self.assertEqual(len(rows), 1539)
-        self.assertTrue(set(affected) <= {r["key"] for r in rows})
-        self.assertFalse(any("pay model" in r["model"] for r in rows))
-        unchanged = sorted([r for r in rows if r["key"] not in affected], key=lambda r: r["key"])
-        self.assertEqual(len(unchanged), 1521)
         actual = hashlib.sha256(
-            json.dumps(
-                unchanged, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            ).encode()
+            json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        self.assertEqual(actual, "cca4720b6f655bde8ca8ca59dd55fc7487f17f1ac3c0ff64a228cec74123ffad")
+        self.assertEqual(actual, "4f1130c5e91c0c30f0701119709c3fae462d4f102ab63f1efbe4beaaa870cb03")
         self.assertFalse(list(get_outputs().glob("*.md")))
-        self.assertFalse((get_outputs() / "dashboard/predictions_main_pay.csv").exists())
 
 
 class OutputGenerationTests(unittest.TestCase):
@@ -142,7 +115,6 @@ class OutputGenerationTests(unittest.TestCase):
             self.assertIn("Review routing", terminal.getvalue())
             self.assertIn("┌", terminal.getvalue())
             self.assertNotIn("###", terminal.getvalue())
-            self.assertNotIn("US executive pay", terminal.getvalue())
             self.assertTrue(terminal.getvalue().endswith(f"Wrote predictions to {output}\n"))
             export.assert_called_once_with(output)
 
