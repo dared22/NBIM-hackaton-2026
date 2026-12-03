@@ -2,10 +2,9 @@
 
 import unittest
 
-from src.data import COLUMNS
 from src.evidence import rule_check as rc
 from src.rules import guardrails as rb
-from tests.support import INSTRUCTION_EXAMPLES, get_state
+from tests.support import INSTRUCTION_EXAMPLES, get_predictions_2026
 
 
 class GuardrailTests(unittest.TestCase):
@@ -187,16 +186,11 @@ class CountryRuleTests(unittest.TestCase):
         self.assertIsNone(self.cr.japan_role(self.fact(jp_found="0")))
 
     def test_a_country_fact_never_lets_the_tool_act_alone(self):
-        from src import pipeline as run
-
-        {c: i for i, c in enumerate(COLUMNS)}
         fired = [
-            d
-            for d in run.general_decisions(state=get_state())
-            if "a company fact applies" in d.review_reason
+            p for p in get_predictions_2026() if "company_fact" in p["review_reason"].split(";")
         ]
         self.assertGreater(len(fired), 10)
-        self.assertTrue(all(d.decided_by == "human review" for d in fired))
+        self.assertTrue(all(p["route"] == "human_review" for p in fired))
 
 
 class PolicyWatchTests(unittest.TestCase):
@@ -272,22 +266,19 @@ class RoutingTests(unittest.TestCase):
         )
 
     def test_abstain_is_only_suggested_where_the_market_has_the_habit(self):
-        from src import pipeline as run
         from src.models import history as bm
         from src.rules import policy as routing
 
-        {c: i for i, c in enumerate(COLUMNS)}
         rows = bm.read_votes(rc.VOTES)
-        habit = routing.abstain_markets(
-            [r for r in rows if r["meeting_date"] < f"{run.YEAR}-01-01"]
-        )
+        habit = routing.abstain_markets([r for r in rows if r["meeting_date"] < "2026-01-01"])
         place = {
             f"{r['meeting_id']}-{r['item_no']}": (r["country"], r["proposal_type"]) for r in rows
         }
-        for d in run.general_decisions(state=get_state()):
-            if d.suggested_vote == "AVSTÅ":
-                self.assertIn(place[d.key], habit)
-                self.assertEqual(d.band, "likely AGAINST board")
+        for p in get_predictions_2026():
+            if p["suggested_vote"] == "AVSTÅ":
+                key = f"{p['meeting_id']}-{p['item_no']}"
+                self.assertIn(place[key], habit)
+                self.assertEqual(p["band"], "likely AGAINST board")
 
 
 class ProposalRuleTests(unittest.TestCase):

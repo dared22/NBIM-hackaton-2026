@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.outputs import write_outputs
-from src.pipeline import general_decisions
+from src.rag.pipeline import predict_2026
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -33,6 +33,12 @@ INSTRUCTION_EXAMPLES = (
 
 
 @lru_cache(maxsize=1)
+def get_predictions_2026() -> tuple[dict, ...]:
+    with patch("socket.socket.connect", side_effect=AssertionError("Unexpected network call")):
+        return tuple(predict_2026(state=get_state()))
+
+
+@lru_cache(maxsize=1)
 def get_outputs() -> Path:
     folder = tempfile.TemporaryDirectory(prefix="nbim-tests-")
     atexit.register(folder.cleanup)
@@ -40,7 +46,7 @@ def get_outputs() -> Path:
         patch("socket.socket.connect", side_effect=AssertionError("Unexpected network call")),
         contextlib.redirect_stdout(io.StringIO()),
     ):
-        write_outputs(general_decisions(state=get_state()), Path(folder.name))
+        write_outputs(get_predictions_2026(), Path(folder.name))
     return Path(folder.name)
 
 

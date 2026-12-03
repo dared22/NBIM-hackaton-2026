@@ -8,40 +8,24 @@ from pathlib import Path
 ROOT = str(Path(__file__).resolve().parents[1])
 
 BOARD_FACTS = str(Path(ROOT) / "data/evidence/assessments/board_facts.jsonl")
-
 RULE_ASSESSMENTS = str(Path(ROOT) / "data/evidence/assessments/decisions.jsonl")
-
-
 JUDGE = str(Path(ROOT) / "data/evidence/assessments/judge.jsonl")
-
+RAG_JEV_CACHE = str(Path(ROOT) / "data/evidence/assessments/rag_jev_v2_cache.jsonl")
+RAG_JUDGE_CACHE = str(Path(ROOT) / "data/evidence/assessments/rag_haiku_judge_cache.jsonl")
 
 DIRECTOR_ISSUER_LINK = str(Path(ROOT) / "data/evidence/director_issuer_link.csv")
-
 DIRECTOR_ROLES = str(Path(ROOT) / "data/evidence/director_roles.csv")
-
 COMPANY_FACTS = str(Path(ROOT) / "data/evidence/jev_pipeline/company_facts.csv")
-
-COMPONENTS_2026 = str(Path(ROOT) / "data/evidence/jev_pipeline/components_2026.csv")
-
 COMPONENTS = str(Path(ROOT) / "data/evidence/jev_pipeline/components_{year}.csv")
-
 DOCUMENTS = str(Path(ROOT) / "data/evidence/jev_pipeline/documents_2026.csv")
-
-
-PROXY_EXCERPTS = str(Path(ROOT) / "data/evidence/proxy_excerpts")
-
 
 OUTPUTS = str(Path(ROOT) / "data/outputs")
 
 GUIDELINES = str(Path(ROOT) / "data/policy/guidelines_2025.json")
-
 LIVE_GUIDELINES = str(Path(ROOT) / "data/policy/guidelines_live.json")
-
 POSITION_PAPERS = str(Path(ROOT) / "data/policy/position_papers.json")
 
-
 VOTES = str(Path(ROOT) / "data/raw/real_votes.csv")
-
 ENV = str(Path(ROOT) / ".env")
 
 

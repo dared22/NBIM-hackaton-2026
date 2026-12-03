@@ -1,4 +1,4 @@
-"""dashboard: NBIM voting decision support."""
+"""dashboard: NBIM voting decision support (Hybrid RAG + Jev v2 + Gated Judge)."""
 
 import json
 import re
@@ -10,6 +10,7 @@ import streamlit as st
 from src import data as paths
 from src.data import ROOT as REPO_ROOT
 from src.models.scoring import prf
+from src.rag.corpus import canonicalize_section_id
 
 ROOT = Path(REPO_ROOT)
 
@@ -20,12 +21,8 @@ VOTES = ROOT / "data" / "raw" / "real_votes.csv"
 ROUTE = {"human_review": "Manuell vurdering", "automatic": "Automatisk"}
 SOURCE = {
     "rule in code": "Regel i kode",
-    "NBIM's earlier reason, same item": "NBIMs tidligere begrunnelse, samme sak",
-    "NBIM's earlier reason, same company": "NBIMs tidligere begrunnelse, samme selskap",
-    "text model": "Tekstmodell",
-    "text match": "Tekstsamsvar",
+    "rag_jev_ranker": "RAG + Jev v2 + seksjonsrangerer",
     "voting principle": "Stemmeprinsipp (støtt styret)",
-    "Jev": "Jev",
     "": "–",
 }
 TYPE = {
@@ -78,7 +75,6 @@ DEFAULT_MIN_CONFIDENCE = (
 BADGE = {"MOT": "red", "AVSTÅ": "orange", "FOR": "green"}
 
 st.set_page_config(page_title="Stemmegivningsagenten", page_icon="🗳️", layout="wide")
-# Key figures: scale with the window and wrap instead of being cut off with "…" in narrow boxes.
 st.html("""<style>
 [data-testid="stMetricValue"] { font-size: clamp(1.25rem, 2.1vw, 2.25rem); }
 [data-testid="stMetricValue"] *, [data-testid="stMetricDelta"], [data-testid="stMetricDelta"] *,
@@ -132,8 +128,9 @@ def load(path, modified=None):
     df = pd.read_csv(path, dtype={"meeting_id": str, "item_no": str}, keep_default_na=False)
     for c in ("confidence", "p_combined"):
         df[c] = pd.to_numeric(df[c])
-    for c in ("p_mot", "p_model"):
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+    for c in ("p_base", "p_jev", "p_haiku"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
     df["Type"] = df["proposal_type"].map(TYPE).fillna(df["proposal_type"])
     df["Rute"] = df["route"].map(ROUTE)
     df["Kilde for sitering"] = df["citation_source"].map(SOURCE).fillna(df["citation_source"])
@@ -153,23 +150,36 @@ def review_why(r):
         elif r["vote"] in ("MOT", "AVSTÅ"):
             out.append(f"Anbefaler {r['vote']}")
         else:
-            out.append("Høy risiko for MOT")
+            out.append("Usikker sannsynlighet")
     names = {
         "rule_needs_person": "Regel slo til, ikke betrodd ennå",
         "instruction_in_text": "Mistenkelig instruksjon i teksten",
-        "no_citation": "Ingen retningslinje funnet",
-        "low_confidence": "Lav sikkerhet",
+        "low_confidence": "Lav sikkerhet / ukjent selskap",
+        "unbacked_against": "Forslag mot styret uten aktiv regel eller tidligere MOT",
+        "company_fact": "Selskapsfaktum krever vurdering",
+        "missing_mgmt_rec": "Styrets anbefaling mangler",
     }
     out += [names[c] for c in codes if c in names]
     return "; ".join(out) if out else "–"
 
 
 def metrics(df):
-    """Precision and recall on MOT votes, against NBIM's actual votes."""
+    """Precision, recall, F1, MOT reached, and exact GVG citation accuracy."""
     pred, actual = df["vote"] == "MOT", df["nbim_vote"] == "MOT"
     p, r, f1, _, _, _ = prf(pred.tolist(), actual.tolist())
     reached = int((actual & ((df["route"] == "human_review") | pred)).sum())
-    return p, r, f1, reached, int(actual.sum())
+    gvg = df[df["rationale_section"].str.startswith("GVG ")]
+    gvg_hits = (
+        int(
+            sum(
+                canonicalize_section_id(str(c)) == canonicalize_section_id(str(g))
+                for c, g in zip(gvg["citation"], gvg["rationale_section"])
+            )
+        )
+        if len(gvg)
+        else 0
+    )
+    return p, r, f1, reached, int(actual.sum()), gvg_hits, len(gvg)
 
 
 def pct(x):
@@ -255,8 +265,7 @@ def md_escape(text):
 
 
 def navigation_position(view):
-    """The row the details show. Reset to the first row when the selection (filters, sorting) changes; follow a
-    new click in the table; otherwise keep the position Forrige/Neste moved to."""
+    """The row the details show. Reset to the first row when the selection changes."""
     s = st.session_state
     signature = hash(tuple(view["meeting_id"] + "-" + view["item_no"]))
     if s.get("nav_signature") != signature:
@@ -280,7 +289,7 @@ def move(step, n):
 
 
 def show_details(r, fasit, docs=None):
-    """One proposal: recommendation, confidence, why, guideline, documents, and (optionally) what NBIM did."""
+    """One proposal: recommendation, confidence, RAG candidates, guideline, documents, and fasit."""
     if docs is None:
         docs = json.loads(r.get("documents") or "[]")
     st.markdown(f"#### {r['company']} · {r['meeting_date']}")
@@ -299,6 +308,7 @@ def show_details(r, fasit, docs=None):
     )
     if r.get("confidence_basis"):
         st.caption(f"Sikkerheten bygger på: {r['confidence_basis']}.")
+
     c = st.columns(5)
     c[0].metric("Anbefaling", r["vote"])
     c[1].metric(
@@ -307,14 +317,17 @@ def show_details(r, fasit, docs=None):
     c[2].metric(
         "Risiko for MOT",
         pct(r["p_combined"]),
-        help="Modellens sannsynlighet for at NBIM stemmer mot styrets anbefaling",
+        help="Kalibrert sannsynlighet for at NBIM stemmer mot styrets anbefaling",
     )
     c[3].metric(
-        "Modell nr. 2 (Marie)",
-        "–" if pd.isna(r.get("p_model")) or r.get("p_model") == "" else pct(float(r["p_model"])),
+        "Jev v2 (RAG)",
+        "–" if pd.isna(r.get("p_jev")) or r.get("p_jev") == "" else pct(float(r["p_jev"])),
+        help="Sannsynlighet fra typesafe/jev-1.14 over topp-8 hentede retningslinjer",
     )
     c[4].metric(
-        "Jev", "–" if pd.isna(r.get("p_mot")) or r.get("p_mot") == "" else pct(float(r["p_mot"]))
+        "Haiku 5.5 (portvakt)",
+        "–" if pd.isna(r.get("p_haiku")) or r.get("p_haiku") == "" else pct(float(r["p_haiku"])),
+        help="Andremodell som kun kjøres på forslag med høy risiko eller regel/faktum",
     )
     st.markdown(
         f"**Styrets anbefaling:** {r['mgmt_rec']} · **Type:** {TYPE.get(r['proposal_type'], r['proposal_type'])}"
@@ -323,11 +336,16 @@ def show_details(r, fasit, docs=None):
     )
     st.markdown("**Retningslinje**")
     st.info(r["guideline_text"] or "Ingen retningslinje funnet: en person avgjør.")
-    st.caption(f"Kilde for siteringen: {SOURCE.get(r['citation_source'], r['citation_source'])}")
+    rag_caption = f"Kilde for siteringen: {SOURCE.get(r['citation_source'], r['citation_source'])}"
+    if r.get("reranked_sections"):
+        top_secs = ", ".join(str(r["reranked_sections"]).split("|")[:5])
+        rag_caption += f" · Topp rangerte GVG-kandidater: {top_secs}"
+    st.caption(rag_caption)
+
     reasons = [x for x in str(r["reasons"]).split(" | ") if x]
     if reasons:
         st.markdown(
-            "**Relevant informasjon og retningslinjer** (fakta og NBIMs historikk, fra datakildene)"
+            "**Relevant informasjon og retningslinjer** (fakta, portvakt-begrunnelse og NBIMs historikk)"
         )
         for reason in reasons:
             st.markdown(f"- {md_escape(reason)}")
@@ -343,40 +361,26 @@ def show_details(r, fasit, docs=None):
 
 ABOUT = """
 - **Anbefaling:** FOR, MOT eller AVSTÅ. Uten grunn til å avvike følger verktøyet styrets anbefaling.
-- **Risiko for MOT:** modellens sannsynlighet for at NBIM stemmer mot styrets anbefaling. Vektene er tilpasset på
-  tidligere år.
-- **Sikkerhet:** modellens sannsynlighet for den anbefalte stemmen: risikoen når anbefalingen går mot styret, ellers
-  1 minus risikoen.
-- **Farger:** anbefalingen er markert (rød MOT, gul AVSTÅ, grønn FOR). Sikkerheten er grønn fra 90 %, gul fra 70 %
-  og rød under 70 %.
-- **Automatisk:** verktøyet foreslår selv. Det gjør det mot styret bare når forslaget hviler på noe en person kan
-  kontrollere: en av NBIMs regler med faktumet bak, NBIMs egen stemme mot styret i samme sak sist.
-- **Manuell vurdering:** alt verktøyet er usikker på går til en person, med grunnen: modellen er usikker, modellene
-  foreslår å stemme mot styret uten regel eller faktum bak, en regel NBIM ikke har fulgt i det siste, et selskap uten
-  historikk, mistenkelig tekst i forslaget.
-- **MOT foreslått eller sett:** NBIMs faktiske MOT-stemmer som verktøyet enten foreslo MOT på eller sendte til en
-  person.
-- **Retningslinje:** punktet i NBIMs stemmeretningslinjer (2025-utgaven) som forslaget hviler på, med ordlyden.
-  «Prinsipp» betyr at verktøyet følger styret.
-- **Hvorfor:** fakta og NBIMs tidligere stemmer. Teksten kommer fra datakildene og er på engelsk.
+- **Hybrid RAG + Jev v2 + portvakt:**
+  1. **Ren tekst-RAG (Topp 8):** henter de 8 mest relevante seksjonene i NBIMs Global Voting Guidelines og posisjonsnotater (uten lekkasje fra `avledet` eller fasit).
+  2. **Jev v2 (`typesafe/jev-1.14`):** rangerer de 8 hentede retningslinjene med anonymisert historikk og selskapsfakta levert før møtet, og kombineres med en lært seksjonsrangerer for sitering.
+  3. **Kronologisk grunnmodell + portvakt (`anthropic/claude-haiku-5.5`):** forslag med forhøyet risiko (`p_base ≥ 5 %`) eller aktivt regel-/faktasignal sendes gjennom en uavhengig språkmodell og kombineres via kryssvalidert stacking (`< 2026`).
+- **Risiko for MOT:** kalibrert sannsynlighet for at NBIM stemmer mot styrets anbefaling. Alle vekter og terskler er tilpasset strengt på tidligere år (`< 2026`).
+- **Sikkerhet:** modellens sannsynlighet for den anbefalte stemmen: risikoen når anbefalingen går mot styret, ellers 1 minus risikoen.
+- **Automatisk vs. manuell vurdering:** verktøyet automatiserer bare klare saker (og aldri forslag mot styret uten aktiv regel eller tidligere MOT-stemme på samme sak). Sikkerhetsflagg, ukjente selskaper, suspenderte regler og usikre saker sendes alltid til en person.
+- **Retningslinje:** ordrett sitat med sidetall fra NBIMs stemmeretningslinjer (2025-utgaven). «Prinsipp» (`P.1`) betyr at verktøyet følger styret automatisk.
 
 **Datagrunnlaget**
-- 1 539 forslag i 2026 fra NBIMs publiserte stemmer. Kombinert modell med stemmehistorikk,
-  NBIMs regler, Jev og en modell nummer to fra Maries løype.
-
-**Viktige forbehold**
-- 2026 er testår, men er kjørt flere ganger under utviklingen. Hvor mange ganger står i `README.md`.
-- Med 66 MOT-stemmer er små forskjeller støy. Resultatene er utviklingsresultater, ikke en urørt ekstern test.
-- Dashbordet gjør aldri API-kall. Alle svar fra språkmodellene er lagret.
-- Dashbordet er bygget av Marie (gren `marie`) og kopiert hit for å vise denne grenens modell.
+- 1 539 forslag i 2026 fra NBIMs publiserte stemmer, med alle vurderinger lagret lokalt.
+- Dashbordet gjør aldri API-kall; kjør `python run.py predict` for å gjenskape prediksjonene uten nettverk.
 """
 
 # ---------------------------------------------------------------- page
 
 st.title("🗳️ Stemmegivningsagenten")
 st.caption(
-    "Forslag til FOR / MOT / AVSTÅ på generalforsamlinger, med begrunnelse, sitert retningslinje og sikkerhet. "
-    "Systemet foreslår; en person tar den endelige avgjørelsen på alt som sendes til manuell vurdering."
+    "Hybrid RAG + Jev v2 + portvakt for FOR / MOT / AVSTÅ på generalforsamlinger, med begrunnelse, "
+    "ordrett sitert retningslinje og sikkerhet. Systemet foreslår; en person tar avgjørelsen ved manuell vurdering."
 )
 
 tab_overview, tab_about = st.tabs(["📊 Oversikt", "ℹ️ Om modellen"])
@@ -395,8 +399,7 @@ with tab_overview:
                 "Bare forslag med dokument bak",
                 value=False,
                 help="Viser bare møter der et selskapsdokument levert før møtet er lenket: SEC for amerikanske "
-                "noteringer, EDINET for Japan og DART for Sør-Korea. Modellen gir en anbefaling også "
-                "uten dokument, da fra stemmehistorikken og NBIMs regler.",
+                "noteringer, EDINET for Japan og DART for Sør-Korea.",
             )
             df_all = df
             if only_data:
@@ -414,9 +417,7 @@ with tab_overview:
                 1.0,
                 DEFAULT_MIN_CONFIDENCE,
                 0.05,
-                help="Skjuler forslag med lavere sikkerhet. Sikkerheten er modellens sannsynlighet for den "
-                "anbefalte stemmen. Usikre forslag mot styret går uansett til en person; "
-                "tabellen sier hvor mange filteret skjuler.",
+                help="Skjuler forslag med lavere sikkerhet. Sett til 0 for å se alle forslag.",
             )
             st.header("Sortering")
             sort_by = st.selectbox("Sorter etter", list(SORT))
@@ -447,7 +448,6 @@ with tab_overview:
             kind="stable",
         )
 
-        # Two rows, one number per box, so no value is cut off: the selection first, then (with fasit) how it scored.
         k = st.columns(5)
         k[0].metric("Forslag", f"{len(view):,}".replace(",", " "))
         k[1].metric("Anbefalt MOT", int((view["vote"] == "MOT").sum()))
@@ -462,7 +462,7 @@ with tab_overview:
         )
         k[4].metric("Gj.sn. sikkerhet", pct(view["confidence"].mean()) if len(view) else "–")
         if fasit and len(view):
-            p, r, f1, reached, n_mot = metrics(view)
+            p, r, f1, reached, n_mot, gvg_hits, n_gvg = metrics(view)
             f = st.columns(5)
             f[0].metric(
                 "Presisjon på MOT",
@@ -483,13 +483,14 @@ with tab_overview:
                 help="NBIMs faktiske MOT-stemmer som enten ble anbefalt MOT eller sendt til manuell vurdering.",
             )
             f[4].metric(
-                "NBIM stemte MOT",
-                n_mot,
-                help="Antall forslag i utvalget der NBIM faktisk stemte MOT.",
+                "Eksakt GVG-sitering",
+                f"{pct(gvg_hits / n_gvg)}" if n_gvg else "–",
+                delta=f"{gvg_hits} av {n_gvg}" if n_gvg else None,
+                delta_color="off",
+                delta_arrow="off",
+                help="Andelen forslag med NBIM GVG-begrunnelse der topp-1 sitert seksjon treffer eksakt.",
             )
 
-        # Which row the details show: a click in the table, or Forrige/Neste (arrow keys). A new selection
-        # (filters or sorting) starts at the first row again.
         pos = navigation_position(view)
         table = pd.DataFrame(
             {
@@ -559,7 +560,7 @@ with tab_overview:
             " ".join(
                 notes
                 + [
-                    "Klikk på en rad, eller bruk Forrige/Neste (pil opp/ned), for å se hvorfor "
+                    "Klikk på en rad, eller bruk Forrige/Neste (pil venstre/høyre), for å se hvorfor "
                     "systemet anbefaler som det gjør."
                 ]
             )
@@ -592,7 +593,7 @@ with tab_overview:
                 args=(-1, len(view)),
                 disabled=pos == 0,
                 width="stretch",
-                help="Forrige rad i tabellen. Tastatur: pil opp.",
+                help="Forrige rad i tabellen.",
             )
             nav[1].markdown(
                 f"Forslag **{pos + 1}** av {len(view)} i utvalget", text_alignment="center"
@@ -605,7 +606,7 @@ with tab_overview:
                 args=(1, len(view)),
                 disabled=pos == len(view) - 1,
                 width="stretch",
-                help="Neste rad i tabellen. Tastatur: pil ned.",
+                help="Neste rad i tabellen.",
             )
             show_details(view.iloc[pos].to_dict(), fasit)
 

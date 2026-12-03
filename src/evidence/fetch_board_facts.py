@@ -1,32 +1,13 @@
 """evidence.fetch board facts: NBIM voting decision support."""
 
-import argparse
-import collections
-import concurrent.futures
-import csv
-import datetime
-import gzip
-import hashlib
-import html
 import json
-import os
 import re
-import threading
-import time
 
 from src import data as paths
 from src.data import read_records
-from src.evidence import rule_check as rc
-from src.evidence.http import call_model, get
 
-VOTES = paths.VOTES
-LINK = paths.DIRECTOR_ISSUER_LINK
 CACHE = paths.BOARD_FACTS
-PASSAGES = paths.PROXY_EXCERPTS
 MODEL = "anthropic/claude-haiku-5.5"
-PASSAGE_CHARS = 160000
-CHUNK = 2000
-SPEND_LIMIT = 5.0  # dollars per run
 
 YES_NO = ("yes", "no")
 ROLE = ("chair", "member", "no")
@@ -175,13 +156,6 @@ SYSTEM = (
     'Give one entry in "nominees" for every name in the list, in the same order. "found" is "no" when the '
     "passages do not mention the person as a nominee or director; then answer unknown for that person.\n\n"
 )
-BOARD_WORDS = re.compile(
-    r"independen|nominee|committee|chair(?:man|person|woman)?\b|lead (?:independent )?director|director since|\bage\b"
-    r"|board of directors|attend|divers|gender|women|female|classified|stagger|say[- ]on[- ]pay|advisory vote"
-    r"|shareholder proposal|stockholder proposal|bylaw|controlled company|voting power|other (?:public|current) "
-    r"|directorships?|chief executive",
-    re.I,
-)
 
 
 def kind_text(kind):
@@ -199,28 +173,6 @@ def questions_text():
         for k, kind, q in NOMINEE_QUESTIONS
     )
     return f'Questions about the board (keys under "board"):\n{board}\n\nQuestions about each nominee:\n{nominee}'
-
-
-def passages_of(text, names):
-    """The passages about the board and the nominees, in document order, up to PASSAGE_CHARS characters."""
-    surnames = {n.split()[-1].lower() for n in names if n.split()}
-    surnames = {s for s in surnames if len(s) >= 4}
-    chunks = [text[i : i + CHUNK] for i in range(0, len(text), CHUNK)]
-
-    def score(chunk):
-        found = [m.group(0).lower() for m in BOARD_WORDS.finditer(chunk)]
-        low = chunk.lower()
-        return 2 * len(set(found)) + min(len(found), 15) + 6 * sum(1 for s in surnames if s in low)
-
-    ranked = sorted(range(len(chunks)), key=lambda i: -score(chunks[i]))
-    keep = sorted(i for i in ranked[: PASSAGE_CHARS // CHUNK] if score(chunks[i]) > 0)
-    parts, last = [], None
-    for i in keep:
-        if last is not None and i != last + 1:
-            parts.append("\n[...]\n")
-        parts.append(chunks[i])
-        last = i
-    return "".join(parts)
 
 
 # Wording a proxy statement has no reason to hold: text that speaks to a machine reading it, or tells
@@ -352,208 +304,6 @@ def parse(reply, passages, names):
 
 def load_cache(path=CACHE):
     return read_records(path, lambda r: (r["company_id"], r["meeting_date"]))
-
-
-def meetings_to_read():
-    """US meetings with director elections in NBIM's vote file: company, date, SEC number, names on the ballot."""
-    cik = {}
-    with open(LINK, encoding="utf-8", newline="") as f:
-        for r in csv.DictReader(f):
-            if r["status"] == "linked":
-                cik[r["company_id"]] = int(r["issuer_cik"])
-    groups = collections.OrderedDict()
-    with open(VOTES, encoding="utf-8-sig", newline="") as f:
-        for r in csv.DictReader(f):
-            m = re.match(r"elect director (.+)", r["proposal_text"].strip(), re.I)
-            if (
-                r["country"] == "United States"
-                and r["proposal_type"] == "DIRECTOR_ELECTION"
-                and m
-                and r["company_id"] in cik
-            ):
-                key = (r["company_id"], r["meeting_date"])
-                g = groups.setdefault(
-                    key,
-                    {
-                        "company_id": key[0],
-                        "meeting_date": key[1],
-                        "company": r["company"],
-                        "cik": cik[r["company_id"]],
-                        "names": [],
-                    },
-                )
-                if m.group(1).strip() not in g["names"]:
-                    g["names"].append(m.group(1).strip())
-    return list(groups.values())
-
-
-def proxy_text(meeting, filings):
-    """(passages, proxy details) for a meeting, from the local copy or the SEC. (None, reason) if there is none."""
-    path = os.path.join(PASSAGES, f"board_{meeting['cik']}_{meeting['meeting_date']}.json.gz")
-    if os.path.exists(path):
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            saved = json.load(f)
-        return saved["passages"], saved["proxy"]
-    listed = filings(meeting["cik"])
-    if listed is None:
-        return None, "SEC filing list not available"
-    pick = pick_proxy(listed, meeting["meeting_date"])
-    if not pick:
-        return None, "no proxy filed 1-120 days before the meeting"
-    filed, form, acc, doc = pick
-    url = f"https://www.sec.gov/Archives/edgar/data/{meeting['cik']}/{acc.replace('-', '')}/{doc}"
-    status, raw = get(url)
-    if status != 200:
-        return None, f"download failed ({status})"
-    passages = passages_of(plain(raw), meeting["names"])
-    proxy = {"url": url, "form": form, "filed": filed}
-    with gzip.open(path, "wt", encoding="utf-8") as f:
-        json.dump({"passages": passages, "proxy": proxy}, f)
-    return passages, proxy
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--limit", type=int, default=0, help="read only this many meetings, spread over the file"
-    )
-    a = ap.parse_args()
-    cache = load_cache()
-    todo = [m for m in meetings_to_read() if (m["company_id"], m["meeting_date"]) not in cache]
-    print(f"{len(cache)} meetings already read, {len(todo)} to read")
-    if a.limit:
-        todo = todo[:: max(1, len(todo) // a.limit)][: a.limit]
-    if todo:
-        key = rc.api_key()
-        if not key:
-            raise SystemExit("No OPENROUTER_API_KEY in .env")
-        os.makedirs(PASSAGES, exist_ok=True)
-        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-        lock, started = threading.Lock(), time.time()
-        count = collections.Counter()
-        spent = {"cost": 0.0, "tokens": 0}
-        listed, list_lock = {}, threading.Lock()
-
-        def filings(cik):
-            with list_lock:
-                if cik not in listed:
-                    listed[cik] = company_filings(cik, "2018-01-01")
-                return listed[cik]
-
-        def work(m):
-            if spent["cost"] > SPEND_LIMIT:
-                return
-            passages, proxy = proxy_text(m, filings)
-            answers, cost, tokens, why = (
-                None,
-                0.0,
-                0,
-                proxy if passages is None else "the reply did not fit the form",
-            )
-            if passages:
-                for _ in range(2):  # one retry if the reply does not fit the form
-                    try:
-                        reply = call_model(request_body(passages, m["names"]), key)
-                    except RuntimeError as e:
-                        why = "call failed: " + str(e)[:120]
-                        break
-                    usage = reply.get("usage") or {}
-                    cost += usage.get("cost") or 0.0
-                    tokens += usage.get("prompt_tokens") or 0
-                    answers = parse(
-                        reply["choices"][0]["message"]["content"] or "", passages, m["names"]
-                    )
-                    if answers:
-                        break
-            with lock:
-                spent["cost"] += cost
-                spent["tokens"] += tokens
-                if answers:
-                    rec = {
-                        "company_id": m["company_id"],
-                        "company": m["company"],
-                        "meeting_date": m["meeting_date"],
-                        "cik": m["cik"],
-                        "proxy": proxy,
-                        "model": MODEL,
-                        "passages_sha256": hashlib.sha256(passages.encode("utf-8")).hexdigest(),
-                        "answers": answers,
-                        "reader_alert": addressed_to_a_reader(passages),
-                    }
-                    cache[(m["company_id"], m["meeting_date"])] = rec
-                    with open(CACHE, "a", encoding="utf-8") as f:
-                        f.write(json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
-                    count["read"] += 1
-                else:
-                    count["failed"] += 1
-                    print(f"  not read: {m['company']} {m['meeting_date']}: {why}", flush=True)
-                n = count["read"] + count["failed"]
-                if n % 25 == 0:
-                    print(
-                        f"  {n}/{len(todo)} meetings, {time.time() - started:.0f}s, ${spent['cost']:.2f}",
-                        flush=True,
-                    )
-
-        with concurrent.futures.ThreadPoolExecutor(5) as pool:
-            list(pool.map(work, todo))
-        print(
-            f"Read {count['read']} meetings ({count['failed']} not read) in {time.time() - started:.0f}s, "
-            f"{spent['tokens'] / 1e6:.1f} million tokens in, ${spent['cost']:.2f}"
-        )
-        if spent["cost"] > SPEND_LIMIT:
-            print(f"Stopped at the spend limit of ${SPEND_LIMIT:.0f}. Run again to continue.")
-    nominees = [n for r in cache.values() for n in r["answers"]["nominees"]]
-    print(
-        f"Wrote {len(cache)} meetings and {len(nominees)} nominees. Nominees found in the proxy: "
-        f"{sum(n['found'] for n in nominees)}."
-    )
-
-
-PROXY_FORMS = ["DEF 14A", "DEFR14A", "DEFC14A", "DEFM14A"]
-MAX_DAYS_BEFORE = 120
-
-
-def company_filings(cik, earliest):
-    """All proxy filings of a company as (filed, form, accession, document), newest first."""
-    status, raw = get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json")
-    if status != 200:
-        return None
-    data = json.loads(raw)
-    blocks = [data["filings"]["recent"]]
-    # Very active filers keep only their newest filings in "recent".
-    for extra in data["filings"].get("files", []):
-        if extra.get("filingTo", "9999") >= earliest:
-            status, raw = get("https://data.sec.gov/submissions/" + extra["name"])
-            if status == 200:
-                blocks.append(json.loads(raw))
-    out = []
-    for b in blocks:
-        for form, filed, acc, doc in zip(
-            b["form"], b["filingDate"], b["accessionNumber"], b["primaryDocument"]
-        ):
-            if form in PROXY_FORMS and doc:
-                out.append((filed, form, acc, doc))
-    return sorted(set(out), reverse=True)
-
-
-def pick_proxy(filings, meeting_date):
-    """Last proxy filed 1 to MAX_DAYS_BEFORE days before the meeting, preferring DEF 14A."""
-    day = datetime.date.fromisoformat(meeting_date)
-    first = (day - datetime.timedelta(days=MAX_DAYS_BEFORE)).isoformat()
-    last = (day - datetime.timedelta(days=1)).isoformat()
-    window = [f for f in filings if first <= f[0] <= last]
-    for form in PROXY_FORMS:
-        hits = [f for f in window if f[1] == form]
-        if hits:
-            return hits[0]
-    return None
-
-
-def plain(doc):
-    text = doc.decode("utf-8", errors="replace")
-    text = re.sub(r"<(script|style|ix:header)\b.*?</\1>", " ", text, flags=re.S | re.I)
-    text = html.unescape(re.sub(r"<[^>]+>", " ", text)).replace("\xa0", " ")
-    return re.sub(r"\s+", " ", text)
 
 
 def simple(s):

@@ -1,8 +1,8 @@
-"""Refresh commands and transports use isolated files and mocked HTTP."""
+"""Refresh commands and HTTP transport use isolated files and mocked HTTP."""
 
-import gzip
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,13 +12,10 @@ from urllib.error import HTTPError
 import run as cli
 from src.data import read_records
 from src.evidence import http as openrouter
-from src.evidence import http as sec
 
 
 class RefreshTests(unittest.TestCase):
     def test_dashboard_command_launches_the_existing_source_file(self):
-        import sys
-
         with (
             patch.object(sys, "argv", ["run.py", "dashboard"]),
             patch.object(cli.subprocess, "call", return_value=0) as launch,
@@ -28,24 +25,6 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 0)
         self.assertTrue(Path(launch.call_args.args[0][-1]).is_file())
         self.assertEqual(Path(launch.call_args.args[0][-1]).name, "dashboard.py")
-
-    def test_sec_gzip_response_and_missing_document(self):
-        response = Mock()
-        response.headers = {"Content-Encoding": "gzip"}
-        response.read.return_value = gzip.compress(b"proxy")
-        response.__enter__ = Mock(return_value=response)
-        response.__exit__ = Mock(return_value=False)
-        with (
-            patch.object(sec.urllib.request, "urlopen", return_value=response),
-            patch.object(sec.time, "sleep"),
-        ):
-            self.assertEqual(sec.get("https://example.test/proxy"), (200, b"proxy"))
-        error = HTTPError("https://example.test/proxy", 404, "missing", {}, io.BytesIO())
-        with (
-            patch.object(sec.urllib.request, "urlopen", side_effect=error),
-            patch.object(sec.time, "sleep"),
-        ):
-            self.assertEqual(sec.get("https://example.test/proxy"), (404, b""))
 
     def test_openrouter_retries_and_preserves_endpoint_and_payload(self):
         response = Mock()
@@ -80,37 +59,16 @@ class RefreshTests(unittest.TestCase):
             )
 
     def test_refresh_dispatch_preserves_arguments_and_restores_argv(self):
-        import sys
+        from src.evidence import judge
+        from src.rag import eval as rag_eval
 
         previous = sys.argv
-        module = Mock()
-        module.main.side_effect = lambda: self.assertEqual(
-            sys.argv, ["board-facts", "--limit", "8"]
-        )
-        with patch.object(cli.importlib, "import_module", return_value=module):
-            cli.refresh_source("board-facts", ["--limit", "8"])
+        with patch.object(judge, "fill") as fill:
+            cli.refresh_source("judge", ["--through-year", "2026"])
         self.assertIs(sys.argv, previous)
-        module.main.assert_called_once()
+        fill.assert_called_once_with(2026)
 
-
-class PolicyRefreshTests(unittest.TestCase):
-    def test_guidelines_refresh_saves_the_fetched_policy(self):
-        from src import data as paths
-        from src.evidence import policy
-
-        with tempfile.TemporaryDirectory() as folder:
-            destination = Path(folder) / "live.json"
-            saved = {"fetched": "2026-11-06", "sentences": ["We will consider this rule."] * 40}
-            with (
-                patch.object(policy, "fetch", return_value=saved),
-                patch.object(paths, "LIVE_GUIDELINES", str(destination)),
-            ):
-                cli.refresh_source("guidelines", [])
-            self.assertEqual(json.loads(destination.read_text()), saved)
-            with (
-                patch.object(policy, "fetch", return_value={"sentences": []}),
-                patch.object(paths, "LIVE_GUIDELINES", str(destination)),
-            ):
-                with self.assertRaises(SystemExit):
-                    cli.refresh_source("guidelines", [])
-            self.assertEqual(json.loads(destination.read_text()), saved)
+        with patch.object(rag_eval, "run_evaluation") as run_eval:
+            cli.refresh_source("rag", ["--workers", "4", "--spend-limit", "2.0"])
+        self.assertIs(sys.argv, previous)
+        run_eval.assert_called_once_with(stage="all", workers=4, spend_limit=2.0, offline=False)

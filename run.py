@@ -1,43 +1,47 @@
-"""Commands for replaying predictions and explicitly refreshing evidence."""
+"""Commands for replaying hybrid RAG predictions, opening the dashboard, and refreshing caches."""
 
 import argparse
-import importlib
 import subprocess
 import sys
 from pathlib import Path
 
 from src.data import ROOT
 
-COLLECTORS = {
-    "director-roles": "fetch_director_roles",
-    "board-facts": "fetch_board_facts",
-    "position-papers": "fetch_position_papers",
-}
-
 
 def predict(output_dir: Path) -> None:
     from src.outputs import write_outputs
-    from src.pipeline import general_decisions
+    from src.rag.pipeline import predict_2026
 
-    general = general_decisions()
-    write_outputs(general, output_dir)
+    predictions = predict_2026()
+    write_outputs(predictions, output_dir)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NBIM voting decision support")
+    parser = argparse.ArgumentParser(description="NBIM voting decision support (Hybrid RAG + Jev)")
     commands = parser.add_subparsers(dest="command", required=True)
-    prediction = commands.add_parser("predict", help="Replay saved inputs without network access")
+
+    prediction = commands.add_parser(
+        "predict", help="Replay the frozen <2026 hybrid RAG pipeline without network access"
+    )
     prediction.add_argument("--output-dir", type=Path, default=Path(ROOT) / "data/outputs")
+
     commands.add_parser("dashboard", help="Open the Norwegian Streamlit dashboard")
-    refresh = commands.add_parser(
-        "refresh", help="Refresh one source; may contact SEC or hosted models"
+
+    evaluation = commands.add_parser(
+        "eval", help="Run Stage 1 retrieval ablation and 2025/2026 evaluation"
     )
+    evaluation.add_argument("--stage", choices=("1", "all"), default="all")
+    evaluation.add_argument("--offline", action="store_true")
+    evaluation.add_argument("--workers", type=int, default=10)
+    evaluation.add_argument("--spend-limit", type=float, default=5.0)
+    evaluation.add_argument("--output-dir", type=Path, default=Path(ROOT) / "data/outputs")
+
+    refresh = commands.add_parser("refresh", help="Refresh one cache; may contact hosted models")
+    refresh.add_argument("target", choices=["rag", "judge", "rule-checks"])
     refresh.add_argument(
-        "target", choices=sorted([*COLLECTORS, "guidelines", "rule-checks", "judge"])
+        "arguments", nargs=argparse.REMAINDER, help="Refresh options, such as --through-year 2026"
     )
-    refresh.add_argument(
-        "arguments", nargs=argparse.REMAINDER, help="Collector options, such as --limit 8"
-    )
+
     args = parser.parse_args()
     if args.command == "predict":
         predict(args.output_dir)
@@ -46,29 +50,38 @@ def main() -> None:
         raise SystemExit(
             subprocess.call([sys.executable, "-m", "streamlit", "run", str(script)], cwd=ROOT)
         )
+    elif args.command == "eval":
+        from src.rag.eval import run_evaluation
+
+        run_evaluation(
+            stage=args.stage,
+            offline=args.offline,
+            workers=args.workers,
+            spend_limit=args.spend_limit,
+            output_dir=args.output_dir,
+        )
     else:
         refresh_source(args.target, args.arguments)
 
 
 def refresh_source(target: str, arguments: list[str]) -> None:
-    if target in COLLECTORS:
-        # Retain the collectors' existing limit options and parsing.
-        module = importlib.import_module("src.evidence." + COLLECTORS[target])
-        previous = sys.argv
-        try:
-            sys.argv = [target, *arguments]
-            module.main()
-        finally:
-            sys.argv = previous
-        return
     parser = argparse.ArgumentParser(prog="refresh " + target)
     if target == "judge":
         parser.add_argument("--through-year", type=int, default=2026)
+    elif target == "rag":
+        parser.add_argument("--workers", type=int, default=10)
+        parser.add_argument("--spend-limit", type=float, default=5.0)
     options = parser.parse_args(arguments)
-    if target == "guidelines":
-        from src.evidence.policy import refresh
 
-        refresh()
+    if target == "rag":
+        from src.rag.eval import run_evaluation
+
+        run_evaluation(
+            stage="all",
+            workers=options.workers,
+            spend_limit=options.spend_limit,
+            offline=False,
+        )
     elif target == "judge":
         from src.evidence.judge import fill
 

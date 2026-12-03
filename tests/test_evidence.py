@@ -3,22 +3,8 @@
 import collections
 import unittest
 
-from src.evidence import fetch_board_facts as fp
 from src.evidence import rule_check as rc
 from tests.support import ANSWER_FIELDS
-
-
-class ProxyReaderTests(unittest.TestCase):
-    def test_proxy_filed_on_or_after_the_meeting_is_never_picked(self):
-        filings = [
-            ("2026-05-20", "DEF 14A", "a-3", "x.htm"),
-            ("2026-05-01", "DEFA14A", "a-2", "y.htm"),
-            ("2026-04-01", "DEF 14A", "a-1", "z.htm"),
-            ("2025-04-01", "DEF 14A", "a-0", "w.htm"),
-        ]
-        self.assertEqual(fp.pick_proxy(filings, "2026-05-20")[2], "a-1")
-        self.assertIsNone(fp.pick_proxy(filings, "2026-04-01"))
-        self.assertIsNone(fp.pick_proxy(filings, "2025-12-01"))
 
 
 class RuleCheckRequestTests(unittest.TestCase):
